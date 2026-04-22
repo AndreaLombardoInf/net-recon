@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""
+NetRecon - Advanced Network Scanner
+A professional-grade network reconnaissance tool for security assessments.
+"""
+
+import socket
+import subprocess
+import platform
+import concurrent.futures
+import ipaddress
+import json
+import argparse
+import sys
+import os
+from datetime import datetime
+
+try:
+    import nmap
+    NMAP_AVAILABLE = True
+except ImportError:
+    NMAP_AVAILABLE = False
+
+# ─── ANSI Colors ───────────────────────────────────────────────────────────────
+class Colors:
+    RED     = "\033[91m"
+    GREEN   = "\033[92m"
+    YELLOW  = "\033[93m"
+    BLUE    = "\033[94m"
+    MAGENTA = "\033[95m"
+    CYAN    = "\033[96m"
+    WHITE   = "\033[97m"
+    BOLD    = "\033[1m"
+    DIM     = "\033[2m"
+    RESET   = "\033[0m"
+
+def banner():
+    print(f"""
+{Colors.CYAN}{Colors.BOLD}
+  ███╗   ██╗███████╗████████╗██████╗ ███████╗ ██████╗ ██████╗ ███╗   ██╗
+  ████╗  ██║██╔════╝╚══██╔══╝██╔══██╗██╔════╝██╔════╝██╔═══██╗████╗  ██║
+  ██╔██╗ ██║█████╗     ██║   ██████╔╝█████╗  ██║     ██║   ██║██╔██╗ ██║
+  ██║╚██╗██║██╔══╝     ██║   ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║
+  ██║ ╚████║███████╗   ██║   ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║
+  ╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝
+{Colors.RESET}
+{Colors.DIM}  Network Reconnaissance Tool v2.0 | For authorized security testing only{Colors.RESET}
+{Colors.YELLOW}  ⚠  Use only on networks you own or have explicit permission to test{Colors.RESET}
+""")
+
+# ─── Port Definitions ──────────────────────────────────────────────────────────
+COMMON_PORTS = {
+    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
+    80: "HTTP", 110: "POP3", 143: "IMAP", 443: "HTTPS", 445: "SMB",
+    3306: "MySQL", 3389: "RDP", 5432: "PostgreSQL", 5900: "VNC",
+    6379: "Redis", 8080: "HTTP-Alt", 8443: "HTTPS-Alt", 27017: "MongoDB",
+    1433: "MSSQL", 1521: "Oracle", 2049: "NFS", 111: "RPC",
+    161: "SNMP", 162: "SNMP-Trap", 389: "LDAP", 636: "LDAPS",
+    873: "Rsync", 1080: "SOCKS", 4444: "Metasploit", 8888: "Jupyter"
+}
+
+VULNERABLE_SERVICES = {
+    "Telnet": "HIGH - Unencrypted protocol, credentials transmitted in plaintext",
+    "FTP": "MEDIUM - Anonymous login may be enabled; credentials unencrypted",
+    "SMB": "HIGH - Check for EternalBlue (MS17-010) and SMBGhost (CVE-2020-0796)",
+    "RDP": "HIGH - Check for BlueKeep (CVE-2019-0708), brute-force risk",
+    "VNC": "MEDIUM - Often weakly authenticated; check for CVE-2006-2369",
+    "Redis": "HIGH - Often unauthenticated; remote code execution possible",
+    "MongoDB": "HIGH - Default install allows unauthenticated access",
+    "Metasploit": "CRITICAL - Metasploit listener detected",
+    "SNMP": "MEDIUM - Default community strings (public/private) often active",
+    "Jupyter": "HIGH - May expose unauthenticated code execution",
+}
+
+# ─── Core Functions ────────────────────────────────────────────────────────────
+
+def ping_host(host: str, timeout: int = 1) -> bool:
+    """Ping a host to check if it's alive."""
+    param = "-n" if platform.system().lower() == "windows" else "-c"
+    count = "1"
+    timeout_flag = "-w" if platform.system().lower() == "windows" else "-W"
+    try:
+        result = subprocess.run(
+            ["ping", param, count, timeout_flag, str(timeout), host],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout + 1
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+def scan_port(host: str, port: int, timeout: float = 0.5) -> dict | None:
+    """Attempt TCP connection to a port and grab banner."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((host, port))
+        if result == 0:
+            banner_text = ""
+            try:
+                sock.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+                banner_text = sock.recv(1024).decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+            sock.close()
+            service = COMMON_PORTS.get(port, "Unknown")
+            return {
+                "port": port,
+                "state": "open",
+                "service": service,
+                "banner": banner_text[:200] if banner_text else "",
+                "risk": VULNERABLE_SERVICES.get(service, "")
+            }
+        sock.close()
+    except Exception:
+        pass
+    return None
+
+def scan_host(host: str, ports: list, threads: int = 100) -> dict:
+    """Scan all specified ports on a host concurrently."""
+    open_ports = []
+    print(f"\n{Colors.CYAN}[*]{Colors.RESET} Scanning {Colors.BOLD}{host}{Colors.RESET}...")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
+        futures = {executor.submit(scan_port, host, port): port for port in ports}
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
+            if result:
+                open_ports.append(result)
+                svc = result["service"]
+                risk_color = Colors.RED if result["risk"].startswith("HIGH") or result["risk"].startswith("CRITICAL") else \
+                             Colors.YELLOW if result["risk"].startswith("MEDIUM") else Colors.GREEN
+                print(f"  {Colors.GREEN}[+]{Colors.RESET} Port {Colors.BOLD}{result['port']}/tcp{Colors.RESET} OPEN "
+                      f"[{Colors.CYAN}{svc}{Colors.RESET}]"
+                      + (f" {risk_color}⚠ {result['risk'][:60]}{Colors.RESET}" if result["risk"] else ""))
+
+    open_ports.sort(key=lambda x: x["port"])
+    return {
+        "host": host,
+        "scan_time": datetime.now().isoformat(),
+        "open_ports": open_ports,
+        "total_open": len(open_ports)
+    }
+
+def discover_hosts(network: str) -> list:
+    """Discover live hosts in a subnet using ping sweep."""
+    live_hosts = []
+    try:
+        net = ipaddress.ip_network(network, strict=False)
+        hosts = list(net.hosts())
+        print(f"{Colors.BLUE}[*]{Colors.RESET} Ping sweeping {Colors.BOLD}{network}{Colors.RESET} "
+              f"({len(hosts)} hosts)...")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as executor:
+            futures = {executor.submit(ping_host, str(host)): str(host) for host in hosts}
+            for future in concurrent.futures.as_completed(futures):
+                host = futures[future]
+                if future.result():
+                    live_hosts.append(host)
+                    try:
+                        hostname = socket.gethostbyaddr(host)[0]
+                    except Exception:
+                        hostname = "N/A"
+                    print(f"  {Colors.GREEN}[+]{Colors.RESET} {Colors.BOLD}{host}{Colors.RESET} "
+                          f"is UP [{Colors.DIM}{hostname}{Colors.RESET}]")
+    except ValueError as e:
+        print(f"{Colors.RED}[!]{Colors.RESET} Invalid network: {e}")
+    return sorted(live_hosts)
+
+def resolve_target(target: str) -> str:
+    """Resolve hostname to IP."""
+    try:
+        ip = socket.gethostbyname(target)
+        if ip != target:
+            print(f"{Colors.BLUE}[*]{Colors.RESET} Resolved {target} → {Colors.BOLD}{ip}{Colors.RESET}")
+        return ip
+    except socket.gaierror:
+        print(f"{Colors.RED}[!]{Colors.RESET} Cannot resolve: {target}")
+        sys.exit(1)
+
+def generate_report(results: list, output_file: str = None) -> str:
+    """Generate a detailed text + JSON report."""
+    report_lines = []
+    report_lines.append("=" * 70)
+    report_lines.append("  NETRECON SECURITY ASSESSMENT REPORT")
+    report_lines.append(f"  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    report_lines.append("=" * 70)
+
+    total_open = sum(r["total_open"] for r in results)
+    high_risk  = sum(1 for r in results for p in r["open_ports"]
+                     if p["risk"].startswith("HIGH") or p["risk"].startswith("CRITICAL"))
+
+    report_lines.append(f"\n  Hosts scanned   : {len(results)}")
+    report_lines.append(f"  Total open ports: {total_open}")
+    report_lines.append(f"  High-risk ports : {high_risk}")
+    report_lines.append("")
+
+    for result in results:
+        report_lines.append("-" * 70)
+        report_lines.append(f"  HOST: {result['host']}  |  Scanned: {result['scan_time']}")
+        report_lines.append("-" * 70)
+        if not result["open_ports"]:
+            report_lines.append("  No open ports found.")
+        for p in result["open_ports"]:
+            risk_tag = f"  ⚠ RISK: {p['risk']}" if p["risk"] else ""
+            report_lines.append(f"  {p['port']:>5}/tcp  {p['service']:<18}{risk_tag}")
+            if p["banner"]:
+                report_lines.append(f"           Banner: {p['banner'][:100]}")
+        report_lines.append("")
+
+    report_lines.append("=" * 70)
+    report_lines.append("  RECOMMENDATIONS")
+    report_lines.append("=" * 70)
+    report_lines.append("  1. Disable or firewall unused services immediately.")
+    report_lines.append("  2. Replace Telnet/FTP with SSH/SFTP.")
+    report_lines.append("  3. Ensure Redis/MongoDB require authentication.")
+    report_lines.append("  4. Apply latest patches for SMB, RDP, and VNC.")
+    report_lines.append("  5. Review SNMP community strings (replace 'public'/'private').")
+    report_lines.append("")
+
+    report_text = "\n".join(report_lines)
+
+    if output_file:
+        txt_file = output_file if output_file.endswith(".txt") else output_file + ".txt"
+        json_file = txt_file.replace(".txt", ".json")
+        with open(txt_file, "w") as f:
+            f.write(report_text)
+        with open(json_file, "w") as f:
+            json.dump(results, f, indent=2)
+        print(f"\n{Colors.GREEN}[+]{Colors.RESET} Report saved: {Colors.BOLD}{txt_file}{Colors.RESET}")
+        print(f"{Colors.GREEN}[+]{Colors.RESET} JSON saved:   {Colors.BOLD}{json_file}{Colors.RESET}")
+
+    return report_text
+
+# ─── CLI Entry Point ───────────────────────────────────────────────────────────
+
+def main():
+    banner()
+
+    parser = argparse.ArgumentParser(
+        description="NetRecon - Network Reconnaissance Tool",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument("targets", nargs="+",
+        help="Target(s): IP, hostname, or CIDR (e.g. 192.168.1.1, example.com, 192.168.1.0/24)")
+    parser.add_argument("-p", "--ports",
+        default="top100",
+        help="Ports to scan: 'top100' (default), 'top1000', 'all', or '22,80,443', or '1-1024'")
+    parser.add_argument("-t", "--threads",
+        type=int, default=200,
+        help="Number of concurrent threads (default: 200)")
+    parser.add_argument("-o", "--output",
+        help="Output report filename (without extension)")
+    parser.add_argument("--discover",
+        action="store_true",
+        help="Run ping sweep before port scanning (for CIDR ranges)")
+    args = parser.parse_args()
+
+    # ── Port list resolution ──────────────────────────────────────────────────
+    if args.ports == "top100":
+        ports = list(COMMON_PORTS.keys())
+    elif args.ports == "top1000":
+        ports = list(range(1, 1001))
+    elif args.ports == "all":
+        ports = list(range(1, 65536))
+        print(f"{Colors.YELLOW}[!]{Colors.RESET} Full port scan (65535 ports) — this will take a while...")
+    elif "-" in args.ports:
+        start, end = args.ports.split("-")
+        ports = list(range(int(start), int(end) + 1))
+    else:
+        ports = [int(p.strip()) for p in args.ports.split(",")]
+
+    print(f"{Colors.BLUE}[*]{Colors.RESET} Scanning {len(ports)} ports with {args.threads} threads\n")
+
+    all_results = []
+
+    for target in args.targets:
+        # Check if CIDR
+        if "/" in target:
+            if args.discover:
+                hosts = discover_hosts(target)
+            else:
+                try:
+                    net = ipaddress.ip_network(target, strict=False)
+                    hosts = [str(h) for h in net.hosts()]
+                except ValueError:
+                    print(f"{Colors.RED}[!]{Colors.RESET} Invalid CIDR: {target}")
+                    continue
+        else:
+            hosts = [resolve_target(target)]
+
+        for host in hosts:
+            result = scan_host(host, ports, threads=args.threads)
+            all_results.append(result)
+
+    # ── Print summary ─────────────────────────────────────────────────────────
+    print(f"\n{Colors.BOLD}{'═' * 60}{Colors.RESET}")
+    report = generate_report(all_results, args.output)
+    print(report)
+
+if __name__ == "__main__":
+    main()
